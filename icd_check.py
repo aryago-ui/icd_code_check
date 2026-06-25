@@ -2,16 +2,38 @@ from pymongo import MongoClient
 from typing import List, Any, Dict
 import math
 import os
+import re
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# Valid ICD-10 pattern: letter followed by digits, optional dot + more digits/chars
+_ICD_CODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{1,6}(\.[A-Za-z0-9]{1,4})?$")
 
 # ------------------------
-# MongoDB connection
+# MongoDB connection (singleton)
 # ------------------------
+_client: MongoClient | None = None
+
+
+def _get_client() -> MongoClient:
+    global _client
+    if _client is None:
+        mongo_uri = os.getenv("MONGO_URI")
+        if not mongo_uri:
+            raise RuntimeError(
+                "MONGO_URI environment variable is required "
+                "(e.g. 'mongodb://user:pass@host:27017')"
+            )
+        _client = MongoClient(mongo_uri)
+    return _client
+
+
 def get_collection():
-    mongo_uri = os.getenv("MONGO_URI", "mongodb://192.168.35.50:27017")
     db_name = os.getenv("DB_NAME", "code-ez-dev")
     coll_name = os.getenv("COLL_NAME", "icd_codes")
-    client = MongoClient(mongo_uri)
-    return client[db_name][coll_name]
+    return _get_client()[db_name][coll_name]
 
 # ------------------------
 # Helpers
@@ -61,14 +83,33 @@ def _doc_has_type(doc: Dict, type_prefix: str) -> bool:
     return False
 
 # ------------------------
+# Input validation
+# ------------------------
+def _sanitize_code(code: str) -> str:
+    """Validate and return a sanitised ICD code string.
+
+    Raises ValueError for anything that does not look like a real ICD code.
+    This also prevents NoSQL injection (e.g. passing a dict/operator).
+    """
+    if not isinstance(code, str):
+        raise TypeError(f"ICD code must be a string, got {type(code).__name__}")
+    code = code.strip()
+    if not _ICD_CODE_RE.match(code):
+        raise ValueError(f"Invalid ICD code format: {code!r}")
+    return code
+
+
+# ------------------------
 # Public API
 # ------------------------
 def is_CMS_ICD(code: str) -> bool:
+    code = _sanitize_code(code)
     coll = get_collection()
     doc = coll.find_one({"$or": [{"code": code}, {"_id": code}]})
     return _doc_has_type(doc, "cms_hcc")
 
 def is_RxHCC_ICD(code: str) -> bool:
+    code = _sanitize_code(code)
     coll = get_collection()
     doc = coll.find_one({"$or": [{"code": code}, {"_id": code}]})
     return _doc_has_type(doc, "rxhcc")
@@ -78,6 +119,7 @@ def codes_to_labels(codes: List[str]) -> List[str]:
     coll = get_collection()
     results = []
     for c in codes:
+        c = _sanitize_code(c)
         doc = coll.find_one({"$or": [{"code": c}, {"_id": c}]})
         cms = _doc_has_type(doc, "cms_hcc")
         rx = _doc_has_type(doc, "rxhcc")
